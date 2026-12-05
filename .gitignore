@@ -17,3 +17,7 @@ yarn-error.log*
 # OS Files
 Thumbs.db
 .DS_Store
+
+# local-only artifacts (backups, diff logs)
+*.old
+*.diff.log
