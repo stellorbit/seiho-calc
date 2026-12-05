@@ -10,8 +10,7 @@
     "build": "astro build",
     "preview": "astro preview",
     "validate": "tsx scripts/validate_schemas.ts",
-    "test": "tsx scripts/validate_schemas.ts && vitest run",
-    "audit:security": "powershell -ExecutionPolicy Bypass -File ../.agents/plugins/adversarial-pipeline/scripts/run_security_audit.ps1"
+    "test": "tsx scripts/validate_schemas.ts && vitest run"
   },
   "dependencies": {
     "astro": "^7.4.14",
