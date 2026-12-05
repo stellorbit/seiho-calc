@@ -21,3 +21,4 @@ Thumbs.db
 # Backups
 *.old
 .backups/
+*.diff.log
