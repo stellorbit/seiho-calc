@@ -1,16 +1,58 @@
-import type { Grade, AgeCategory, WinterZone, Criteria } from '../schemas/masterSchema';
+import type { Grade, AgeCategory, Criteria, HousingLimit, MajorGrade } from '../schemas/masterSchema';
 import type { CalculationInput, CalculationResult, PersonInput, DisabilityDetailType } from './types';
 import rawCriteria from '../data/criteria_202610.json';
+import { parseDate, parseMonthStart, ageAt, isUntilFirstMarch31AfterAge, isUnder3, type YMD } from './dateRules';
 
 // ビルド時・テスト時にZodで検証済みの基準データ
 const criteriaData = rawCriteria as unknown as Criteria;
+
+// 児童（18歳に達する日以後の最初の3月31日までの者）を年齢のみで判定する際の上限年齢
+const CHILD_MAX_AGE = 18;
+// 小学校修了前（12歳に達する日以後の最初の3月31日まで）を年齢のみで判定する際の上限年齢
+const PRIMARY_END_MAX_AGE = 12;
+
+// 出生順（年長が先）の比較。生年月日が両方あれば日付、なければ年齢の降順、同順は入力順
+function compareBirthOrder(a: number, b: number, births: Array<YMD | null>, ages: number[]): number {
+  const ba = births[a];
+  const bb = births[b];
+  if (ba && bb) {
+    const diff = ba.y - bb.y || ba.m - bb.m || ba.d - bb.d;
+    if (diff !== 0) return diff;
+  } else if (ages[a] !== ages[b]) {
+    return ages[b] - ages[a];
+  }
+  return a - b;
+}
+
+type MembersKey10 = '1' | '2' | '3' | '4' | '5' | '6' | '7' | '8' | '9' | '10';
+type MembersKey9 = Exclude<MembersKey10, '10'>;
+
+function toMajorGrade(grade: Grade): MajorGrade {
+  return grade.charAt(0) as MajorGrade;
+}
+
+function membersKeyUpTo10(n: number): MembersKey10 {
+  return String(Math.min(n, 10)) as MembersKey10;
+}
+
+// 9人までは表の額、10人以上は9人の額に1人を増すごとの額を加える
+function byMembersWithIncrement(table: { byMembers: Record<MembersKey9, number>; perPersonOver9: number }, n: number): number {
+  if (n <= 9) return table.byMembers[String(n) as MembersKey9];
+  return table.byMembers['9'] + (n - 9) * table.perPersonOver9;
+}
+
+// 100倍した整数値を受け取り、元の額の10円未満を10円に切り上げる（浮動小数点の誤差を避けるため整数で扱う）
+function ceilTo10FromTimes100(valueTimes100: number): number {
+  return Math.ceil(valueTimes100 / 1000) * 10;
+}
 
 export function getAgeCategory(age: number): AgeCategory {
   const safeAge = Math.max(0, Math.floor(age));
   if (safeAge <= 2) return '0_2';
   if (safeAge <= 5) return '3_5';
   if (safeAge <= 11) return '6_11';
-  if (safeAge <= 19) return '12_19';
+  if (safeAge <= 17) return '12_17';
+  if (safeAge <= 19) return '18_19';
   if (safeAge <= 40) return '20_40';
   if (safeAge <= 59) return '41_59';
   if (safeAge <= 64) return '60_64';
@@ -38,7 +80,7 @@ export function mapDisabilityToCategory(detail: DisabilityDetailType): 'none' | 
 
 export function calculateWelfare(
   input: CalculationInput,
-  housingLimits: { '1': number; '2': number; '3_5': number; '6_plus': number }
+  housingLimits: HousingLimit
 ): CalculationResult {
   const n = input.members.length;
   if (n <= 0) {
@@ -46,91 +88,174 @@ export function calculateWelfare(
   }
 
   const grade = input.grade;
+  const majorGrade = toMajorGrade(grade);
 
-  // 1. 第1類合算
-  let category1Sum = 0;
-  for (const m of input.members) {
+  // 年齢要件の基準日（試算月の初日）。生年月日は基準日がある場合のみ使用する
+  const baseDate = parseMonthStart(input.calcMonth);
+  const births: Array<YMD | null> = input.members.map((m) => (baseDate ? parseDate(m.birthDate) : null));
+
+  const ages: number[] = input.members.map((m, idx) => {
+    const birth = births[idx];
+    if (birth && baseDate) return ageAt(birth, baseDate);
     if (m.age === null || m.age === undefined || isNaN(m.age)) {
       throw new Error(`世帯員の年齢が未入力です（ID: ${m.id}）。年齢を正しく入力してください。`);
     }
-    const ageCat = getAgeCategory(m.age);
-    category1Sum += criteriaData.category1Standard[ageCat][grade];
+    return Math.max(0, Math.floor(m.age));
+  });
+  const birthDateUsed = births.some((b) => b !== null);
+
+  // 児童（18歳に達する日以後の最初の3月31日まで）・3歳未満・小学校修了前（12歳到達後の最初の3月31日まで）
+  // 生年月日がない場合は年齢のみで判定（18歳・12歳は該当として扱う）
+  const isChild = ages.map((age, idx) => {
+    const birth = births[idx];
+    return birth && baseDate ? isUntilFirstMarch31AfterAge(birth, 18, baseDate) : age <= CHILD_MAX_AGE;
+  });
+  const isUnderThree = ages.map((age, idx) => {
+    const birth = births[idx];
+    return birth && baseDate ? isUnder3(birth, baseDate) : age < 3;
+  });
+  const isBeforePrimaryEnd = ages.map((age, idx) => {
+    const birth = births[idx];
+    return birth && baseDate ? isUntilFirstMarch31AfterAge(birth, 12, baseDate) : age <= PRIMARY_END_MAX_AGE;
+  });
+
+  // 告示 別表第1 第1章1(2)ア: 基準生活費 = A（第1類合算×逓減率＋第2類）＋B（経過的加算）
+  // その額の10円未満の端数は10円に切り上げる
+  const membersKey10 = membersKeyUpTo10(n);
+
+  // 1. 第1類合算
+  let category1Sum = 0;
+  for (const age of ages) {
+    category1Sum += criteriaData.category1Standard[getAgeCategory(age)][grade];
   }
 
-  // 2. 逓減率
-  const memberKey = String(Math.min(n, 8));
-  const reductionRate = criteriaData.reductionRates[memberKey] ?? 57;
-  const category1Reduced = Math.floor((category1Sum * reductionRate) / 100);
+  // 2. 逓減率（百分率の整数）
+  const reductionRate = criteriaData.reductionRates[membersKey10];
+  const category1ReducedTimes100 = category1Sum * reductionRate;
+  const category1Reduced = Math.floor(category1ReducedTimes100 / 100);
 
-  // 3. 第2類加算および10円未満切り上げ
-  const cat2Key = String(Math.min(n, 5));
-  const category2 = criteriaData.category2Standard[cat2Key][grade] ?? 0;
-  const baseAmount = Math.ceil((category1Reduced + category2) / 10) * 10;
+  // 3. 第2類（全級地同額。10人以上は1人増すごとに加算）
+  const category2 = byMembersWithIncrement(criteriaData.category2Standard, n);
 
-  // 4. 特例加算と経過的加算
+  // 4. 生活扶助本体に係る経過的加算（世帯人員に応じた年齢別の額を世帯員ごとに合算）
+  const transTable = criteriaData.transitionalAddition[membersKey10];
+  let transitionalAddition = 0;
+  for (const age of ages) {
+    transitionalAddition += transTable[getAgeCategory(age)][grade];
+  }
+
+  // 5. 端数処理（10円未満切り上げ）後に特例加算（1人につき月額2,500円）を加える
+  const baseAmount = ceilTo10FromTimes100(category1ReducedTimes100 + (category2 + transitionalAddition) * 100);
   const temporarySpecialAddition = criteriaData.temporarySpecialAdditionPerPerson * n;
-  const transKey = String(Math.min(n, 3));
-  const transitionalAddition = criteriaData.transitionalAddition[transKey]?.[grade] ?? 0;
-  const calculated2026 = baseAmount + transitionalAddition + temporarySpecialAddition;
 
-  // 5. 従前額保障比較
-  const guaranteeKey = String(Math.min(n, 3));
-  const guaranteedAmount = criteriaData.guaranteedPreviousStandard[guaranteeKey]?.[grade] ?? 0;
-  const finalLivelihoodAmount = Math.max(calculated2026, guaranteedAmount);
+  // 期末一時扶助: 12月の基準生活費に期末一時扶助費の表に定める額を加える（第1章1(2)ア）
+  const yearEndAllowance =
+    baseDate && baseDate.m === 12 ? byMembersWithIncrement(criteriaData.yearEndAllowance[grade], n) : 0;
+  const finalLivelihoodAmount = baseAmount + temporarySpecialAddition + yearEndAllowance;
 
-  // 6. 各種加算
-  // 6.1 児童養育加算 (18歳以下)
-  const childCount = input.members.filter(m => m.age <= 18).length;
-  const childCareAddition = childCount * criteriaData.childCareAdditionPerChild;
+  // 6. 各種加算（告示 別表第1 第2章。加算額は1・2・3級地の区分）
+  // 6.1 児童養育加算（第2章6）: 高等学校等修了前の児童1人につき10,190円
+  const childIndexes = ages.map((_, idx) => idx).filter((idx) => isChild[idx]);
+  const childCount = childIndexes.length;
+  // 経過的加算（6(2)）: ア 4人以上の世帯の3歳未満児、ウ 第3子以降で3歳以上・小学校修了前の児童に1人4,330円
+  // （イ 3人以下の世帯の3歳未満児は入院等の場合に限られるため居宅の試算では対象外）
+  const childrenByBirthOrder = [...childIndexes].sort((a, b) => compareBirthOrder(a, b, births, ages));
+  let childCareTransitionalCount = 0;
+  childrenByBirthOrder.forEach((idx, order) => {
+    const ruleA = n >= 4 && isUnderThree[idx];
+    const ruleC = order >= 2 && !isUnderThree[idx] && isBeforePrimaryEnd[idx];
+    if (ruleA || ruleC) childCareTransitionalCount++;
+  });
+  const childCareTransitional = childCareTransitionalCount * criteriaData.childCareTransitionalPerChild;
+  const childCareAddition = childCount * criteriaData.childCareAdditionPerChild + childCareTransitional;
 
-  // 6.2 母子加算 (ひとり親かつ児童がいる場合のみ適用)
-  let singleParentAddition = 0;
-  if (input.isSingleParent && childCount > 0 && n > 1) {
-    const spTable = criteriaData.singleParentAddition[grade];
-    if (childCount === 1) {
-      singleParentAddition = spTable.oneChild;
-    } else if (childCount === 2) {
-      singleParentAddition = spTable.twoChildren;
-    } else {
-      singleParentAddition = spTable.twoChildren + (childCount - 2) * spTable.additionalPerChild;
-    }
-  }
-
-  // 6.3 障害者加算 (細分化区分から区分A/Bへマッピング)
-  let disabilityAddition = 0;
-  let disabilityTypeACount = 0;
-  let disabilityTypeBCount = 0;
-  const disTable = criteriaData.disabilityAddition[grade];
-  for (const m of input.members) {
+  // 6.2 障害者加算（第2章2）: 区分A/B＋重度障害者加算（2(3)）は重複調整の対象。家族介護（2(4)）は対象外
+  const disTable = criteriaData.disabilityAddition[majorGrade];
+  const disabilityAmounts = input.members.map((m) => {
     const cat = mapDisabilityToCategory(m.disabilityDetail);
-    if (cat === 'typeA') {
-      disabilityAddition += disTable.typeA;
-      disabilityTypeACount++;
-    } else if (cat === 'typeB') {
-      disabilityAddition += disTable.typeB;
-      disabilityTypeBCount++;
+    const base = cat === 'typeA' ? disTable.typeA : cat === 'typeB' ? disTable.typeB : 0;
+    return base + (m.severeCare ? criteriaData.severeDisabilityAddition : 0);
+  });
+  const disabilityTypeACount = input.members.filter((m) => mapDisabilityToCategory(m.disabilityDetail) === 'typeA').length;
+  const disabilityTypeBCount = input.members.filter((m) => mapDisabilityToCategory(m.disabilityDetail) === 'typeB').length;
+  const severeDisabilityCount = input.members.filter((m) => m.severeCare).length;
+  const familyCareCount = input.members.filter(
+    (m) => m.familyCare && mapDisabilityToCategory(m.disabilityDetail) === 'typeA'
+  ).length;
+  const familyCareAddition = familyCareCount * criteriaData.familyCareAddition;
+  let disabilityAddition = disabilityAmounts.reduce((sum, v) => sum + v, 0);
+
+  // 6.3 母子加算（第2章8）: 養育に当たる者（世帯主＝1人目）について、児童（18歳年度末まで、または障害のある20歳未満）の数に応じて算定
+  let singleParentAddition = 0;
+  let singleParentChildCount = 0;
+  let singleParentTransitional = 0;
+  let overlapAdjusted = false;
+  if (input.isSingleParent && n > 1) {
+    const spChildIndexes = input.members
+      .map((m, idx) => ({ m, idx }))
+      .filter(({ m, idx }) => idx > 0 && (isChild[idx] || (ages[idx] < 20 && mapDisabilityToCategory(m.disabilityDetail) !== 'none')))
+      .map(({ idx }) => idx);
+    singleParentChildCount = spChildIndexes.length;
+
+    if (singleParentChildCount > 0) {
+      const spTable = criteriaData.singleParentAddition[majorGrade];
+      // 経過的加算（8(2)ア）: 3人以上の世帯で児童が1人の場合、世帯人員・児童の年齢・級地に応じた額
+      if (n >= 3 && singleParentChildCount === 1) {
+        const bands = criteriaData.singleParentTransitional[n >= 5 ? '5' : (String(n) as '3' | '4')];
+        const childAge = ages[spChildIndexes[0]];
+        const band = bands.find((b) => childAge >= b.minAge && childAge <= b.maxAge);
+        singleParentTransitional = band ? band.amounts[grade] : 0;
+      }
+      const firstChildAmount = spTable.oneChild + singleParentTransitional;
+      const extraAmount =
+        (singleParentChildCount >= 2 ? spTable.secondChild : 0) +
+        Math.max(0, singleParentChildCount - 2) * spTable.perChildFromThird;
+
+      // 告示 第2章9: 同一の者が障害者加算と母子加算の両方に該当する場合は高い方（同額はいずれか一方）を算定。
+      // 児童2人以上の場合に児童1人につき加算する額は重複調整を行わない。
+      const parentDisability = disabilityAmounts[0];
+      if (parentDisability > 0) {
+        overlapAdjusted = true;
+        if (parentDisability >= firstChildAmount) {
+          singleParentAddition = extraAmount;
+          singleParentTransitional = 0;
+        } else {
+          disabilityAddition -= parentDisability;
+          singleParentAddition = firstChildAmount + extraAmount;
+        }
+      } else {
+        singleParentAddition = firstChildAmount + extraAmount;
+      }
     }
   }
 
-  // 6.4 冬季加算（参考値）
-  let winterAdditionEstimate = 0;
-  if (input.winterZone) {
-    const wZoneTable = criteriaData.winterAddition[input.winterZone]?.[grade];
-    if (wZoneTable) {
-      if (n === 1) winterAdditionEstimate = wZoneTable.single;
-      else if (n === 2) winterAdditionEstimate = wZoneTable.two;
-      else if (n <= 5) winterAdditionEstimate = wZoneTable.three_to_five;
-      else winterAdditionEstimate = wZoneTable.six_plus;
-    }
+  // 6.4 妊産婦加算（第2章1）: 1級地及び2級地は同額
+  const pregTable = criteriaData.pregnancyAddition[majorGrade];
+  let pregnancyAddition = 0;
+  let pregnancyCount = 0;
+  for (const m of input.members) {
+    const status = m.pregnancyStatus ?? 'none';
+    if (status === 'none') continue;
+    pregnancyCount++;
+    pregnancyAddition +=
+      status === 'pregnant_under6' ? pregTable.pregnantUnder6 : status === 'pregnant_6plus' ? pregTable.pregnant6Plus : pregTable.postpartum;
   }
 
-  const totalAdditions = childCareAddition + singleParentAddition + disabilityAddition;
+  // 6.4 冬季加算（第2類の地区別冬季加算額。全級地同額、世帯人員別）
+  // 冬季加算額は10円単位のため、端数処理後の額に加算しても算定結果は同一
+  const winterAdditionEstimate = input.winterZone
+    ? byMembersWithIncrement(criteriaData.winterAddition[input.winterZone], n)
+    : 0;
+
+  const totalAdditions =
+    childCareAddition + singleParentAddition + disabilityAddition + familyCareAddition + pregnancyAddition;
 
   // 7. 住宅扶助・共益費算定
   let housingLimit = housingLimits['1'];
   if (n === 2) housingLimit = housingLimits['2'];
   else if (n >= 3 && n <= 5) housingLimit = housingLimits['3_5'];
-  else if (n >= 6) housingLimit = housingLimits['6_plus'];
+  else if (n === 6) housingLimit = housingLimits['6'];
+  else if (n >= 7) housingLimit = housingLimits['7_plus'];
 
   // 純家賃サニタイズ
   let pureRent: number | null = null;
@@ -193,20 +318,30 @@ export function calculateWelfare(
       reductionRate,
       category1Reduced,
       category2,
-      baseAmount,
       transitionalAddition,
+      baseAmount,
       temporarySpecialAddition,
-      calculated2026,
-      guaranteedAmount,
+      yearEndAllowance,
       finalLivelihoodAmount,
     },
     additions: {
       childCareAddition,
       childCareCount: childCount,
+      childCareTransitional,
+      childCareTransitionalCount,
       singleParentAddition,
+      singleParentChildCount,
+      singleParentTransitional,
       disabilityAddition,
       disabilityTypeACount,
       disabilityTypeBCount,
+      severeDisabilityCount,
+      familyCareAddition,
+      familyCareCount,
+      pregnancyAddition,
+      pregnancyCount,
+      overlapAdjusted,
+      birthDateUsed,
       winterAdditionEstimate,
       totalAdditions,
     },
