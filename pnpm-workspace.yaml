@@ -12,3 +12,7 @@ onlyBuiltDependencies:
 
 overrides:
   undici: '>=7.30.1'
+  ws: '>=8.23.0'
+  semver: '>=7.8.6'
+  css-what: '>=8.1.0'
+  vite: '>=8.3.7'
